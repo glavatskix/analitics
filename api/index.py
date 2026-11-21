@@ -15,6 +15,7 @@
 """
 
 import os
+import hmac
 import re
 import json
 import urllib.request
@@ -33,20 +34,22 @@ DIGEST_SECRET = os.environ.get("DIGEST_SECRET", "")
 UPSTASH_URL = os.environ.get("UPSTASH_REDIS_REST_URL", "").rstrip("/")
 UPSTASH_TOKEN = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "")
 MY_CHANNELS = [c.strip() for c in os.environ.get("MY_CHANNELS", "").split(",") if c.strip()]
+REPORT_READ_KEY = os.environ.get("REPORT_READ_KEY", "")
+REPORT_KEY = "digest_report:v1"
 RECENT_VIDEOS_COUNT = 5
 
 
-def redis_command(*args):
+def redis_command(*args, timeout=10):
     if not UPSTASH_URL or not UPSTASH_TOKEN:
         return None
     resp = requests.post(UPSTASH_URL, headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"},
-                          json=list(args), timeout=10)
+                          json=list(args), timeout=timeout)
     resp.raise_for_status()
     return resp.json().get("result")
 
 
-def get_snapshot(key):
-    raw = redis_command("GET", key)
+def get_snapshot(key, timeout=10):
+    raw = redis_command("GET", key, timeout=timeout)
     if not raw:
         return None
     try:
@@ -110,11 +113,13 @@ def fetch_channel_snapshot(identifier):
     videos = {}
     if video_ids:
         stats_data = api_get("videos", {"part": "statistics", "id": ",".join(video_ids), "key": YOUTUBE_API_KEY})
-        for item in stats_data.get("items", []):
-            videos[item["id"]] = {
-                "title": video_titles.get(item["id"], "?"),
-                "views": int(item["statistics"].get("viewCount", 0)),
-            }
+        by_id = {item["id"]: item for item in stats_data.get("items", [])}
+        for video_id in video_ids:
+            if video_id in by_id:
+                videos[video_id] = {
+                    "title": video_titles.get(video_id, "?"),
+                    "views": int(by_id[video_id]["statistics"].get("viewCount", 0)),
+                }
 
     return {"channel_id": channel_id, "title": title, "subs": subs, "videos": videos}
 
@@ -122,6 +127,9 @@ def fetch_channel_snapshot(identifier):
 def build_digest():
     lines = [f"☀️ Утренняя сводка по каналам — {datetime.now(timezone.utc).strftime('%d.%m.%Y')}\n"]
     errors = []
+
+    channels = []
+    collected_at = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
     for identifier in MY_CHANNELS:
         try:
@@ -139,21 +147,33 @@ def build_digest():
         lines.append(f"Подписчиков: {current['subs']:,} ({sign}{subs_delta} за день)".replace(",", " "))
 
         prev_videos = previous.get("videos", {})
+        report_videos = []
         for vid, vdata in current["videos"].items():
             prev_views = prev_videos.get(vid, {}).get("views", vdata["views"])
             views_delta = vdata["views"] - prev_views
+            report_videos.append({
+                "id": vid, "title": vdata["title"], "views": vdata["views"],
+                "delta": views_delta if "views" in prev_videos.get(vid, {}) else None,
+            })
             vsign = "+" if views_delta >= 0 else ""
             short_title = vdata["title"][:50] + ("…" if len(vdata["title"]) > 50 else "")
             lines.append(f"  • {short_title}: {vdata['views']:,} ({vsign}{views_delta})".replace(",", " "))
         lines.append("")
 
-        save_snapshot(snap_key, current)
+        channels.append({
+            "id": current["channel_id"], "title": current["title"], "subscribers": current["subs"],
+            "delta": subs_delta if "subs" in previous else None,
+            "previous_at": previous.get("collected_at"), "videos": report_videos,
+        })
+        save_snapshot(snap_key, {**current, "collected_at": collected_at})
 
     if errors:
         lines.append("⚠️ Не удалось проверить:")
         lines.extend(f"  {e}" for e in errors)
 
-    return "\n".join(lines)
+    return "\n".join(lines), {
+        "version": 1, "collected_at": collected_at, "failed_channels": len(errors), "channels": channels,
+    }
 
 
 def telegram_send_message(text):
@@ -177,8 +197,36 @@ def digest():
     if not MY_CHANNELS:
         return jsonify({"error": "Не заданы каналы в MY_CHANNELS"}), 400
     try:
-        text = build_digest()
+        text, report = build_digest()
         telegram_send_message(text)
+        if REPORT_READ_KEY and report["channels"]:
+            try:
+                redis_command("SET", REPORT_KEY, json.dumps(report, ensure_ascii=False), timeout=2)
+            except requests.RequestException:
+                app.logger.warning("Could not cache the analytics report")
         return jsonify({"ok": True, "sent": text})
     except Exception as e:
         return jsonify({"ok": False, "error": str(e)}), 500
+
+@app.get("/api/report")
+def read_report():
+    if not REPORT_READ_KEY:
+        return report_response({"error": "report_disabled"}, 404)
+    expected = ("Bearer " + REPORT_READ_KEY).encode()
+    supplied = request.headers.get("Authorization", "").encode()
+    if not hmac.compare_digest(supplied, expected):
+        return report_response({"error": "unauthorized"}, 401)
+    try:
+        report = get_snapshot(REPORT_KEY, timeout=5)
+    except requests.RequestException:
+        return report_response({"error": "report_unavailable"}, 503)
+    if not report:
+        return report_response({"error": "report_pending"}, 404)
+    return report_response(report, 200)
+
+
+def report_response(payload, status):
+    response = jsonify(payload)
+    response.status_code = status
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
