@@ -18,6 +18,9 @@ import os
 import hmac
 import re
 import json
+import uuid
+from zoneinfo import ZoneInfo
+from concurrent.futures import ThreadPoolExecutor
 import urllib.request
 import urllib.parse
 import urllib.error
@@ -37,6 +40,13 @@ MY_CHANNELS = [c.strip() for c in os.environ.get("MY_CHANNELS", "").split(",") i
 REPORT_READ_KEY = os.environ.get("REPORT_READ_KEY", "")
 REPORT_KEY = "digest_report:v1"
 RECENT_VIDEOS_COUNT = 5
+MILESTONE_STATE_KEY = "digest_milestones:v1"
+MILESTONE_LOCK_KEY = "digest_milestones:lock:v1"
+MILESTONE_VIEWS = (100, 500, 1000)
+MILESTONE_RECENT_VIDEOS = 20
+MILESTONE_VIDEO_DAYS = 30
+MILESTONE_SUBSCRIBER_CEILING = 1000
+LOCAL_TZ = ZoneInfo("Asia/Yekaterinburg")
 
 
 def redis_command(*args, timeout=10):
@@ -62,10 +72,10 @@ def save_snapshot(key, value):
     redis_command("SET", key, json.dumps(value, ensure_ascii=False))
 
 
-def api_get(endpoint, params):
+def api_get(endpoint, params, timeout=20):
     url = f"https://www.googleapis.com/youtube/v3/{endpoint}?" + urllib.parse.urlencode(params)
     try:
-        with urllib.request.urlopen(url, timeout=20) as resp:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
             return json.loads(resp.read().decode())
     except urllib.error.HTTPError as e:
         try:
@@ -88,40 +98,45 @@ def extract_channel_identifier(url):
     return "handle", url
 
 
-def fetch_channel_snapshot(identifier):
+def fetch_channel_snapshot(identifier, recent_count=RECENT_VIDEOS_COUNT, api_timeout=20):
     kind, value = extract_channel_identifier(identifier)
     params = {"part": "snippet,statistics,contentDetails", "key": YOUTUBE_API_KEY}
     if kind == "id":
         params["id"] = value
     else:
         params["forHandle"] = f"@{value}"
-    data = api_get("channels", params)
+    data = api_get("channels", params, timeout=api_timeout)
     if not data.get("items"):
         raise RuntimeError(f"Канал не найден: {identifier}")
     channel = data["items"][0]
     channel_id = channel["id"]
     title = channel["snippet"]["title"]
-    subs = int(channel.get("statistics", {}).get("subscriberCount", 0))
+    stats = channel.get("statistics", {})
+    subs = int(stats.get("subscriberCount", 0))
+    subs_hidden = bool(stats.get("hiddenSubscriberCount") or "subscriberCount" not in stats)
     uploads_playlist = channel["contentDetails"]["relatedPlaylists"]["uploads"]
 
     playlist_data = api_get("playlistItems", {"part": "snippet", "playlistId": uploads_playlist,
-                                                "maxResults": RECENT_VIDEOS_COUNT, "key": YOUTUBE_API_KEY})
+                                                "maxResults": recent_count, "key": YOUTUBE_API_KEY}, timeout=api_timeout)
     video_items = playlist_data.get("items", [])
     video_ids = [it["snippet"]["resourceId"]["videoId"] for it in video_items]
     video_titles = {it["snippet"]["resourceId"]["videoId"]: it["snippet"]["title"] for it in video_items}
 
     videos = {}
     if video_ids:
-        stats_data = api_get("videos", {"part": "statistics", "id": ",".join(video_ids), "key": YOUTUBE_API_KEY})
+        stats_data = api_get("videos", {"part": "statistics,snippet,status", "id": ",".join(video_ids), "key": YOUTUBE_API_KEY}, timeout=api_timeout)
         by_id = {item["id"]: item for item in stats_data.get("items", [])}
         for video_id in video_ids:
             if video_id in by_id:
                 videos[video_id] = {
                     "title": video_titles.get(video_id, "?"),
                     "views": int(by_id[video_id]["statistics"].get("viewCount", 0)),
+                    "published_at": by_id[video_id].get("snippet", {}).get("publishedAt"),
+                    "public": by_id[video_id].get("status", {}).get("privacyStatus") == "public",
                 }
 
-    return {"channel_id": channel_id, "title": title, "subs": subs, "videos": videos}
+    return {"channel_id": channel_id, "title": title, "subs": subs,
+            "subs_hidden": subs_hidden, "videos": videos}
 
 
 def build_digest():
@@ -144,7 +159,8 @@ def build_digest():
         subs_delta = current["subs"] - previous.get("subs", current["subs"])
         sign = "+" if subs_delta >= 0 else ""
         lines.append(f"📺 {current['title']}")
-        lines.append(f"Подписчиков: {current['subs']:,} ({sign}{subs_delta} за день)".replace(",", " "))
+        subs_suffix = f"{sign}{subs_delta} с прошлого замера" if "subs" in previous else "первый замер"
+        lines.append(f"Подписчиков: {current['subs']:,} ({subs_suffix})".replace(",", " "))
 
         prev_videos = previous.get("videos", {})
         report_videos = []
@@ -157,7 +173,8 @@ def build_digest():
             })
             vsign = "+" if views_delta >= 0 else ""
             short_title = vdata["title"][:50] + ("…" if len(vdata["title"]) > 50 else "")
-            lines.append(f"  • {short_title}: {vdata['views']:,} ({vsign}{views_delta})".replace(",", " "))
+            views_suffix = f"{vsign}{views_delta}" if "views" in prev_videos.get(vid, {}) else "первый замер"
+            lines.append(f"  • {short_title}: {vdata['views']:,} ({views_suffix})".replace(",", " "))
         lines.append("")
 
         channels.append({
@@ -176,12 +193,12 @@ def build_digest():
     }
 
 
-def telegram_send_message(text):
+def telegram_send_message(text, timeout=30):
     url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
     max_len = 4000
     chunks = [text[i:i + max_len] for i in range(0, len(text), max_len)] or [""]
     for chunk in chunks:
-        resp = requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": chunk}, timeout=30)
+        resp = requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": chunk}, timeout=timeout)
         resp.raise_for_status()
         data = resp.json()
         if not data.get("ok"):
@@ -230,3 +247,166 @@ def report_response(payload, status):
     response.status_code = status
     response.headers["Cache-Control"] = "private, no-store"
     return response
+
+# Independent daytime milestone snapshots. The morning digest retains its own
+# baseline. The first successful scan is deliberately silent, including after
+# adding new channels; public counts cannot identify individual subscribers.
+
+def milestone_datetime(value):
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return dt.astimezone(timezone.utc) if dt.tzinfo else None
+    except (ValueError, TypeError):
+        return None
+
+
+def milestone_transition(current, previous, now):
+    """Pure transition: new high-water subscriber count and crossed view
+    thresholds. Never backfill already attained milestones at first scan.
+    Only channels first observed below 1000 public subscribers are tracked.
+    A channel reaching 1000 gets its final milestone and then retires."""
+    old = previous if isinstance(previous, dict) else None
+    subs = current.get("subs")
+    hidden = current.get("subs_hidden", True)
+    valid_subs = isinstance(subs, int) and not hidden and subs >= 0
+    eligible = (valid_subs and subs < MILESTONE_SUBSCRIBER_CEILING) if old is None else bool(old.get("eligible"))
+    active = eligible and valid_subs
+    old_high = old.get("max_subs", subs) if old else subs
+    if not isinstance(old_high, int):
+        old_high = subs if valid_subs else 0
+    high = max(old_high, subs) if valid_subs else old_high
+    events = []
+    if old and active and subs > old_high:
+        events.append({"kind": "subs", "title": current["title"], "count": subs,
+                       "increase": subs - old_high,
+                       "first": old_high == 0 and subs == 1})
+    prior_at = milestone_datetime(old.get("checked_at")) if old else None
+    tracked = old.get("videos", {}) if old else {}
+    new_videos = {}
+    cutoff = now - timedelta(days=MILESTONE_VIDEO_DAYS)
+    for vid, info in current.get("videos", {}).items():
+        published = milestone_datetime(info.get("published_at"))
+        views = info.get("views")
+        if not (info.get("public") and published and cutoff <= published <= now
+                and isinstance(views, int) and views >= 0):
+            continue
+        prev = tracked.get(vid)
+        if isinstance(prev, dict):
+            previous_peak = max(0, int(prev.get("peak", 0)))
+        else:
+            # Newly published since prior scan: count thresholds actually
+            # reached. Existing untracked uploads establish a silent baseline.
+            previous_peak = 0 if old and prior_at and published >= prior_at else views
+        reached = [t for t in MILESTONE_VIEWS if previous_peak < t <= views]
+        if old and active and reached:
+            events.append({"kind": "views", "title": current["title"],
+                           "video": str(info.get("title", "?"))[:100],
+                           "id": vid, "views": views, "threshold": reached[-1],
+                           "crossed": reached})
+        new_videos[vid] = {"peak": max(previous_peak, views),
+                           "published_at": info["published_at"]}
+    for vid, info in tracked.items():
+        p = milestone_datetime(info.get("published_at")) if isinstance(info, dict) else None
+        if vid not in new_videos and p and p >= cutoff:
+            new_videos[vid] = info
+    new_videos = dict(sorted(new_videos.items(),
+                             key=lambda item: item[1]["published_at"], reverse=True)[:60])
+    return {"eligible": eligible and (not valid_subs or subs < MILESTONE_SUBSCRIBER_CEILING),
+            "max_subs": high if valid_subs or old else 0,
+            "checked_at": now.isoformat(),
+            "videos": new_videos}, events
+
+
+def milestone_format(events):
+    lines = ["🎉 Новые достижения на YouTube"]
+    for event in events:
+        if event["kind"] == "subs":
+            if event["first"]:
+                lines.append(f"✨ {event['title']}: первый подписчик!")
+            else:
+                lines.append(f"👤 {event['title']}: {event['count']:,} подписчиков, +{event['increase']} к предыдущему максимуму".replace(",", " "))
+        else:
+            lines.append(f"🚀 {event['title']}: {event['threshold']:,} просмотров!\n"
+                         f"{event['video']} — сейчас {event['views']:,}\n"
+                         f"https://youtu.be/{event['id']}".replace(",", " "))
+    return "\n\n".join(lines)
+
+
+def milestone_error(e):
+    text = str(e)
+    for token in (YOUTUBE_API_KEY, TELEGRAM_TOKEN, UPSTASH_TOKEN, DIGEST_SECRET, REPORT_READ_KEY, TELEGRAM_CHAT_ID):
+        if token:
+            text = text.replace(token, "[скрыто]")
+    return text[:250]
+
+
+def run_milestones(now=None):
+    now = now or datetime.now(timezone.utc)
+    if not 9 <= now.astimezone(LOCAL_TZ).hour <= 21:
+        return {"ok": True, "skipped": "quiet_hours", "alerts": 0}
+    if not (UPSTASH_URL and UPSTASH_TOKEN and YOUTUBE_API_KEY and TELEGRAM_TOKEN and TELEGRAM_CHAT_ID and MY_CHANNELS):
+        return {"ok": False, "error": "missing_configuration"}
+    lock = uuid.uuid4().hex
+    if redis_command("SET", MILESTONE_LOCK_KEY, lock, "NX", "EX", 120, timeout=3) != "OK":
+        return {"ok": True, "skipped": "already_running", "alerts": 0}
+    try:
+        raw = redis_command("GET", MILESTONE_STATE_KEY, timeout=3)
+        if raw:
+            state = json.loads(raw)
+            if not isinstance(state, dict) or not isinstance(state.get("channels"), dict):
+                raise ValueError("invalid_milestone_state")
+        else:
+            state = {"version": 1, "channels": {}}
+        channels = dict(state["channels"])
+        events, errors, checked = [], [], 0
+        seen = set()
+        def snapshot(identifier):
+            try:
+                return fetch_channel_snapshot(identifier, recent_count=MILESTONE_RECENT_VIDEOS, api_timeout=5), None
+            except Exception as e:
+                return None, milestone_error(e)
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            observations = list(pool.map(snapshot, MY_CHANNELS))
+        for current, error in observations:
+            if error is not None:
+                errors.append(error)
+                continue
+            try:
+                cid = current["channel_id"]
+                if cid in seen:
+                    continue
+                seen.add(cid)
+                entry, new_events = milestone_transition(current, channels.get(cid), now)
+                channels[cid] = entry
+                checked += 1
+                events.extend(new_events)
+            except Exception as e:
+                errors.append(milestone_error(e))
+        # Never advance baseline for a failed Telegram send.
+        if events:
+            telegram_send_message(milestone_format(events), timeout=5)
+        if checked:
+            redis_command("SET", MILESTONE_STATE_KEY,
+                          json.dumps({"version": 1, "channels": channels}, ensure_ascii=False), timeout=3)
+        return {"ok": not errors, "checked_channels": checked, "alerts": len(events),
+                "baseline_created": not bool(raw), "errors": errors}
+    finally:
+        # Release only this invocation's lock; another invocation could have
+        # acquired it after expiry.
+        try:
+            redis_command("EVAL", "if redis.call('GET',KEYS[1])==ARGV[1] then return redis.call('DEL',KEYS[1]) else return 0 end",
+                          1, MILESTONE_LOCK_KEY, lock, timeout=3)
+        except Exception:
+            app.logger.warning("Milestone lock release unavailable; it will expire")
+
+
+@app.route("/api/milestones", methods=["GET", "POST"])
+def milestones():
+    secret = request.args.get("secret", "")
+    if not DIGEST_SECRET or not hmac.compare_digest(secret.encode(), DIGEST_SECRET.encode()):
+        return jsonify({"error": "Неверный или отсутствующий secret"}), 401
+    try:
+        result = run_milestones()
+        return jsonify(result)
+    except Exception as e:
+        return jsonify({"ok": False, "error": milestone_error(e)}), 500
