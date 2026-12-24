@@ -55,7 +55,10 @@ def redis_command(*args, timeout=10):
     resp = requests.post(UPSTASH_URL, headers={"Authorization": f"Bearer {UPSTASH_TOKEN}"},
                           json=list(args), timeout=timeout)
     resp.raise_for_status()
-    return resp.json().get("result")
+    data = resp.json()
+    if "error" in data or "result" not in data:
+        raise RuntimeError("Redis command failed")
+    return data["result"]
 
 
 def get_snapshot(key, timeout=10):
@@ -269,15 +272,16 @@ def milestone_transition(current, previous, now):
     subs = current.get("subs")
     hidden = current.get("subs_hidden", True)
     valid_subs = isinstance(subs, int) and not hidden and subs >= 0
-    eligible = (valid_subs and subs < MILESTONE_SUBSCRIBER_CEILING) if old is None else bool(old.get("eligible"))
-    active = eligible and valid_subs
-    old_high = old.get("max_subs", subs) if old else subs
+    known = old is not None and old.get("eligible") is not None
+    eligible = old["eligible"] if known else (subs < MILESTONE_SUBSCRIBER_CEILING if valid_subs else None)
+    active = eligible is True
+    old_high = old.get("max_subs", subs) if known else subs
     if not isinstance(old_high, int):
         old_high = subs if valid_subs else 0
     high = max(old_high, subs) if valid_subs else old_high
     events = []
-    if old and active and subs > old_high:
-        events.append({"kind": "subs", "title": current["title"], "count": subs,
+    if known and active and valid_subs and subs > old_high:
+        events.append({"kind": "subs", "title": str(current["title"])[:100], "count": subs,
                        "increase": subs - old_high,
                        "first": old_high == 0 and subs == 1})
     prior_at = milestone_datetime(old.get("checked_at")) if old else None
@@ -296,10 +300,10 @@ def milestone_transition(current, previous, now):
         else:
             # Newly published since prior scan: count thresholds actually
             # reached. Existing untracked uploads establish a silent baseline.
-            previous_peak = 0 if old and prior_at and published >= prior_at else views
+            previous_peak = 0 if known and prior_at and published >= prior_at else views
         reached = [t for t in MILESTONE_VIEWS if previous_peak < t <= views]
-        if old and active and reached:
-            events.append({"kind": "views", "title": current["title"],
+        if known and active and reached:
+            events.append({"kind": "views", "title": str(current["title"])[:100],
                            "video": str(info.get("title", "?"))[:100],
                            "id": vid, "views": views, "threshold": reached[-1],
                            "crossed": reached})
@@ -311,8 +315,9 @@ def milestone_transition(current, previous, now):
             new_videos[vid] = info
     new_videos = dict(sorted(new_videos.items(),
                              key=lambda item: item[1]["published_at"], reverse=True)[:60])
-    return {"eligible": eligible and (not valid_subs or subs < MILESTONE_SUBSCRIBER_CEILING),
-            "max_subs": high if valid_subs or old else 0,
+    retired = active and valid_subs and subs >= MILESTONE_SUBSCRIBER_CEILING
+    return {"eligible": False if retired else eligible,
+            "max_subs": high if valid_subs or known else None,
             "checked_at": now.isoformat(),
             "videos": new_videos}, events
 
@@ -340,6 +345,49 @@ def milestone_error(e):
     return text[:250]
 
 
+class MilestoneRejected(RuntimeError):
+    """Telegram conclusively rejected the message; retry the saved batch."""
+
+
+def telegram_send_milestone(text):
+    if len(text) > 3900:
+        raise ValueError("milestone message exceeds safe maximum")
+    url = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}/sendMessage"
+    resp = requests.post(url, json={"chat_id": TELEGRAM_CHAT_ID, "text": text,
+                                    "disable_web_page_preview": True}, timeout=3)
+    # A Telegram JSON response with ok=false is a confirmed rejection.
+    # A timeout/transport error, 5xx or malformed response is ambiguous.
+    if resp.status_code < 500:
+        try:
+            data = resp.json()
+        except ValueError:
+            resp.raise_for_status()
+            raise RuntimeError("Unexpected Telegram response")
+        if data.get("ok") is False:
+            raise MilestoneRejected("Telegram rejected milestone message")
+        resp.raise_for_status()
+        if data.get("ok") is True:
+            return
+    resp.raise_for_status()
+    raise RuntimeError("Unexpected Telegram response")
+
+
+def milestone_batch(events):
+    # One message per run, retain overflow for future scans; never cut a line.
+    n = 0
+    for i in range(1, len(events) + 1):
+        if len(milestone_format(events[:i])) > 3600:
+            break
+        n = i
+    return events[:n], events[n:]
+
+
+def save_milestone_state(state):
+    if redis_command("SET", MILESTONE_STATE_KEY,
+                     json.dumps(state, ensure_ascii=False), timeout=3) != "OK":
+        raise RuntimeError("Could not save milestone state")
+
+
 def run_milestones(now=None):
     now = now or datetime.now(timezone.utc)
     if not 9 <= now.astimezone(LOCAL_TZ).hour <= 21:
@@ -347,10 +395,10 @@ def run_milestones(now=None):
     if not (UPSTASH_URL and UPSTASH_TOKEN and YOUTUBE_API_KEY and TELEGRAM_TOKEN and TELEGRAM_CHAT_ID and MY_CHANNELS):
         return {"ok": False, "error": "missing_configuration"}
     lock = uuid.uuid4().hex
-    if redis_command("SET", MILESTONE_LOCK_KEY, lock, "NX", "EX", 120, timeout=3) != "OK":
+    if redis_command("SET", MILESTONE_LOCK_KEY, lock, "NX", "EX", 120, timeout=2) != "OK":
         return {"ok": True, "skipped": "already_running", "alerts": 0}
     try:
-        raw = redis_command("GET", MILESTONE_STATE_KEY, timeout=3)
+        raw = redis_command("GET", MILESTONE_STATE_KEY, timeout=2)
         if raw:
             state = json.loads(raw)
             if not isinstance(state, dict) or not isinstance(state.get("channels"), dict):
@@ -358,14 +406,20 @@ def run_milestones(now=None):
         else:
             state = {"version": 1, "channels": {}}
         channels = dict(state["channels"])
-        events, errors, checked = [], [], 0
+        pending = state.get("pending", [])
+        if not isinstance(pending, list):
+            raise ValueError("invalid_milestone_pending")
+        # A previous sending attempt without confirmation is ambiguous.
+        # Never resend it automatically (it may already be visible in Telegram).
+        errors = ["previous_milestone_delivery_uncertain"] if state.get("inflight") else []
+        events, checked = list(pending), 0
         seen = set()
         def snapshot(identifier):
             try:
-                return fetch_channel_snapshot(identifier, recent_count=MILESTONE_RECENT_VIDEOS, api_timeout=5), None
+                return fetch_channel_snapshot(identifier, recent_count=MILESTONE_RECENT_VIDEOS, api_timeout=3), None
             except Exception as e:
                 return None, milestone_error(e)
-        with ThreadPoolExecutor(max_workers=6) as pool:
+        with ThreadPoolExecutor(max_workers=12) as pool:
             observations = list(pool.map(snapshot, MY_CHANNELS))
         for current, error in observations:
             if error is not None:
@@ -382,20 +436,40 @@ def run_milestones(now=None):
                 events.extend(new_events)
             except Exception as e:
                 errors.append(milestone_error(e))
-        # Never advance baseline for a failed Telegram send.
-        if events:
-            telegram_send_message(milestone_format(events), timeout=5)
-        if checked:
-            redis_command("SET", MILESTONE_STATE_KEY,
-                          json.dumps({"version": 1, "channels": channels}, ensure_ascii=False), timeout=3)
-        return {"ok": not errors, "checked_channels": checked, "alerts": len(events),
+        # Commit new high watermarks plus a pending queue before making
+        # any external send. Mark the intended batch inflight atomically:
+        # a crash or network timeout never replays an ambiguous delivery.
+        batch, rest = milestone_batch(events)
+        next_state = {"version": 1, "channels": channels, "pending": rest,
+                      "inflight": batch}
+        if checked or events or state.get("inflight"):
+            save_milestone_state(next_state)
+        sent = 0
+        if batch:
+            try:
+                telegram_send_milestone(milestone_format(batch))
+            except MilestoneRejected as e:
+                next_state["pending"] = batch + rest
+                next_state["inflight"] = []
+                save_milestone_state(next_state)
+                errors.append(milestone_error(e))
+            except Exception:
+                # Do not expose URL/token or retry an uncertain delivery.
+                # Preserve all unsent pending events, log the uncertain batch.
+                errors.append("milestone_delivery_uncertain")
+            else:
+                sent = len(batch)
+                next_state["inflight"] = []
+                save_milestone_state(next_state)
+        return {"ok": not errors, "checked_channels": checked, "alerts": sent,
+                "pending_alerts": len(next_state["pending"]),
                 "baseline_created": not bool(raw), "errors": errors}
     finally:
         # Release only this invocation's lock; another invocation could have
         # acquired it after expiry.
         try:
             redis_command("EVAL", "if redis.call('GET',KEYS[1])==ARGV[1] then return redis.call('DEL',KEYS[1]) else return 0 end",
-                          1, MILESTONE_LOCK_KEY, lock, timeout=3)
+                          1, MILESTONE_LOCK_KEY, lock, timeout=2)
         except Exception:
             app.logger.warning("Milestone lock release unavailable; it will expire")
 
@@ -407,6 +481,6 @@ def milestones():
         return jsonify({"error": "Неверный или отсутствующий secret"}), 401
     try:
         result = run_milestones()
-        return jsonify(result)
+        return jsonify(result), 200 if result.get("ok") else 503
     except Exception as e:
         return jsonify({"ok": False, "error": milestone_error(e)}), 500
