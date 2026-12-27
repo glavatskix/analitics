@@ -53,6 +53,50 @@ def snap(subs=0, videos=None, hidden=False, cid="test", title="Example"):
             "subs_hidden": hidden, "videos": videos or {}}
 
 class ApiTests(unittest.TestCase):
+    def test_raw_channel_id_and_previous_identifier_forms(self):
+        cid = "UC" + "Ab9_-" * 4 + "X7"
+        self.assertEqual(len(cid), 24)
+        forms = {
+            cid: ("id", cid),
+            "  " + cid + "  ": ("id", cid),
+            "https://www.youtube.com/channel/" + cid + "/videos?x=1": ("id", cid),
+            "https://www.youtube.com/@MyChannel/videos?x=1": ("handle", "MyChannel"),
+            "@MyChannel": ("handle", "MyChannel"),
+            "MyChannel": ("handle", "MyChannel"),
+            "@" + cid: ("handle", cid),
+            "UC123": ("handle", "UC123"),
+        }
+        for value, expected in forms.items():
+            with self.subTest(value=value):
+                self.assertEqual(m.extract_channel_identifier(value), expected)
+
+    def test_nine_bare_ids_digest_uses_id_not_forHandle(self):
+        # Synthetic IDs, no real channels or external calls in the public repo.
+        ids = ["UC" + str(i) * 22 for i in range(1, 10)]
+        lookups, saved = [], []
+        def fake_api(endpoint, params, timeout=20):
+            if endpoint == "channels":
+                self.assertIn("id", params)
+                self.assertNotIn("forHandle", params)
+                cid = params["id"]
+                self.assertIn(cid, ids)
+                lookups.append(cid)
+                return {"items": [{"id": cid, "snippet": {"title": "Channel " + cid[-1]},
+                    "statistics": {"subscriberCount": "42"},
+                    "contentDetails": {"relatedPlaylists": {"uploads": "uploads-" + cid}}}]}
+            if endpoint == "playlistItems":
+                return {"items": []}
+            raise AssertionError(endpoint)
+        with patch.object(m, "MY_CHANNELS", ids), patch.object(m, "api_get", side_effect=fake_api), \
+             patch.object(m, "get_snapshot", return_value=None), \
+             patch.object(m, "save_snapshot", side_effect=lambda key, value: saved.append(key)):
+            digest, report = m.build_digest()
+        self.assertEqual(lookups, ids)
+        self.assertEqual(report["failed_channels"], 0)
+        self.assertEqual(len(report["channels"]), 9)
+        self.assertEqual(len(saved), 9)
+        self.assertNotIn("Не удалось проверить", digest)
+
     def test_fetch_metadata_exact_parts_and_hidden_count(self):
         calls=[]
         def fake_api(endpoint,params,timeout=20):

@@ -98,6 +98,10 @@ def extract_channel_identifier(url):
         return "handle", url.split("/@")[-1].split("?")[0].split("/")[0]
     if url.startswith("@"):
         return "handle", url[1:]
+    # A bare canonical YouTube channel ID is not a handle. Preserve explicit
+    # @handles even if they happen to look like channel IDs.
+    if re.fullmatch(r"UC[A-Za-z0-9_-]{22}", url):
+        return "id", url
     return "handle", url
 
 
